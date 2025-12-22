@@ -1,0 +1,443 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 基础类型定义（兼容旧编译器） */
+#define uint8 unsigned char
+#define uint32 unsigned int
+#define uint64 unsigned long long
+
+/* SM3 初始向量 IV */
+#define SM3_IV_A 0x7380166F
+#define SM3_IV_B 0x4914B2B9
+#define SM3_IV_C 0x172442D7
+#define SM3_IV_D 0xDA8A0600
+#define SM3_IV_E 0xA96F30BC
+#define SM3_IV_F 0x163138AA
+#define SM3_IV_G 0xE38DEE4D
+#define SM3_IV_H 0xB0FB0E4E
+
+/* 轮常量 */
+#define SM3_T0 0x79CC4519
+#define SM3_T1 0x7A879D8A
+
+/* 循环左移 */
+#define SM3_ROL(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+
+/* 布尔函数 FFj */
+static uint32 sm3_ff(uint32 x, uint32 y, uint32 z, int j)
+{
+    if (j <= 15) {
+        return x ^ y ^ z;
+    } else {
+        return (x & y) | (x & z) | (y & z);
+    }
+}
+
+/* 布尔函数 GGj */
+static uint32 sm3_gg(uint32 x, uint32 y, uint32 z, int j)
+{
+    if (j <= 15) {
+        return x ^ y ^ z;
+    } else {
+        return (x & y) | ((~x) & z);
+    }
+}
+
+/* 置换函数 P0 */
+static uint32 sm3_p0(uint32 x)
+{
+    return x ^ SM3_ROL(x, 9) ^ SM3_ROL(x, 17);
+}
+
+/* 置换函数 P1 */
+static uint32 sm3_p1(uint32 x)
+{
+    return x ^ SM3_ROL(x, 15) ^ SM3_ROL(x, 23);
+}
+
+/* 消息填充 */
+static uint8* sm3_pad(const uint8* msg, unsigned int msg_len, unsigned int* padded_len)
+{
+    uint64 msg_bit_len;
+    unsigned int k_bit;
+    uint8* padded;
+    int i;
+
+    msg_bit_len = (uint64)msg_len * 8;
+    k_bit = (448 - (msg_bit_len + 1) % 512) % 512;
+    *padded_len = msg_len + 1 + (k_bit / 8) + 8;
+
+    padded = (uint8*)malloc(*padded_len);
+    if (!padded) return NULL;
+
+    memcpy(padded, msg, msg_len);
+    padded[msg_len] = 0x80;
+    memset(padded + msg_len + 1, 0, k_bit / 8);
+    
+    for (i = 0; i < 8; i++) {
+        padded[*padded_len - 8 + i] = (msg_bit_len >> (56 - 8 * i)) & 0xFF;
+    }
+    return padded;
+}
+
+/* 分组扩展 */
+static void sm3_expand(const uint8* block, uint32 W[68], uint32 W1[64])
+{
+    int i;
+    for (i = 0; i < 16; i++) {
+        W[i] = (uint32)block[4*i] << 24 
+             | (uint32)block[4*i+1] << 16 
+             | (uint32)block[4*i+2] << 8 
+             | (uint32)block[4*i+3];
+    }
+    
+    for (i = 16; i < 68; i++) {
+        W[i] = sm3_p1(W[i-16] ^ W[i-9] ^ SM3_ROL(W[i-3], 15)) 
+             ^ SM3_ROL(W[i-13], 7) 
+             ^ W[i-6];
+    }
+    
+    for (i = 0; i < 64; i++) {
+        W1[i] = W[i] ^ W[i + 4];
+    }
+}
+
+/* 压缩函数 */
+static void sm3_compress(uint32* hash, const uint8* block)
+{
+    uint32 A, B, C, D, E, F, G, H;
+    uint32 W[68], W1[64];
+    uint32 SS1, SS2, TT1, TT2, Tj;
+    int j;
+
+    A = hash[0];
+    B = hash[1];
+    C = hash[2];
+    D = hash[3];
+    E = hash[4];
+    F = hash[5];
+    G = hash[6];
+    H = hash[7];
+
+    sm3_expand(block, W, W1);
+
+    for (j = 0; j < 64; j++) {
+        Tj = (j <= 15) ? SM3_T0 : SM3_T1;
+        
+        SS1 = SM3_ROL((SM3_ROL(A, 12) + E + SM3_ROL(Tj, j)), 7);
+        SS2 = SS1 ^ SM3_ROL(A, 12);
+        
+        TT1 = sm3_ff(A, B, C, j) + D + SS2 + W1[j];
+        TT2 = sm3_gg(E, F, G, j) + H + SS1 + W[j];
+        
+        D = C;
+        C = SM3_ROL(B, 9);
+        B = A;
+        A = TT1;
+        H = G;
+        G = SM3_ROL(F, 19);
+        F = E;
+        E = sm3_p0(TT2);
+    }
+
+    hash[0] ^= A;
+    hash[1] ^= B;
+    hash[2] ^= C;
+    hash[3] ^= D;
+    hash[4] ^= E;
+    hash[5] ^= F;
+    hash[6] ^= G;
+    hash[7] ^= H;
+}
+
+/* 计算SM3哈希值 */
+static int sm3_hash(const uint8* input, unsigned int input_len, uint8* output)
+{
+    uint32 hash[8];
+    unsigned int padded_len;
+    uint8* padded;
+    unsigned int i;
+
+    if (!input || !output) return -1;
+
+    hash[0] = SM3_IV_A;
+    hash[1] = SM3_IV_B;
+    hash[2] = SM3_IV_C;
+    hash[3] = SM3_IV_D;
+    hash[4] = SM3_IV_E;
+    hash[5] = SM3_IV_F;
+    hash[6] = SM3_IV_G;
+    hash[7] = SM3_IV_H;
+
+    padded = sm3_pad(input, input_len, &padded_len);
+    if (!padded) return -2;
+
+    for (i = 0; i < padded_len; i += 64) {
+        sm3_compress(hash, padded + i);
+    }
+
+    for (i = 0; i < 8; i++) {
+        output[4*i] = (hash[i] >> 24) & 0xFF;
+        output[4*i+1] = (hash[i] >> 16) & 0xFF;
+        output[4*i+2] = (hash[i] >> 8) & 0xFF;
+        output[4*i+3] = hash[i] & 0xFF;
+    }
+
+    free(padded);
+    return 0;
+}
+
+/* 测试用例定义 */
+typedef struct {
+    const char* input;       // 测试输入字符串
+    const char* expected;    // 标准预期哈希值
+    const char* desc;        // 用例描述
+} TestCase;
+
+/* 3组指定测试用例 */
+TestCase test_cases[] = {
+    {
+        "",  // 用例1：空字符串（修正原代码的空格，空字符串应为""）
+        "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b",
+        "用例1：空字符串（\"\"）"
+    },
+    {
+        "abc",  // 用例2："abc"
+        "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0",
+        "用例2：字符串\"abc\""
+    },
+    {
+        "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",  // 用例3：长字符串
+        "debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732",
+        "用例3：长字符串（32个\"abcd\"）"
+    }
+};
+
+/* 辅助函数：将哈希输出字节数组转换为十六进制字符串 */
+static void hash_to_hex(uint8* hash, char* hex_str)
+{
+    int i;
+    for (i = 0; i < 32; i++) {
+        sprintf(hex_str + 2*i, "%02x", hash[i]);
+    }
+    hex_str[64] = '\0';  // 哈希值固定64位十六进制
+}
+
+// ====================================== 新增雪崩效应测试相关代码 ======================================
+/* 雪崩效应测试配置：5组比特翻转位置（字节索引1-based，比特索引1-based，高位为第1位） */
+typedef struct {
+    int byte_idx;    // 要修改的字节索引（1-based）
+    int bit_idx;     // 要修改的比特索引（1-based，高位为第1位）
+    const char* desc;// 测试描述
+} AvalancheConfig;
+
+/* 5组雪崩效应测试配置 */
+AvalancheConfig avalanche_configs[] = {
+    {1, 1, "第1字节的第1比特"},
+    {2, 2, "第2字节的第2比特"},
+    {3, 3, "第3字节的第3比特"},
+    {6, 1, "第6字节的第1比特"},
+    {11, 5, "第11字节的第5比特"}
+};
+
+/* 辅助函数：打印十六进制字符串（每8字节加空格分隔） */
+static void print_hex_with_space(const uint8* data, int len)
+{
+    for (int i = 0; i < len; i++) {
+        printf("%02x", data[i]);
+        if ((i + 1) % 8 == 0 && i != len - 1) {
+            printf(" ");
+        }
+    }
+}
+
+/* 辅助函数：统计两个哈希值的差异比特数 */
+static int count_diff_bits(uint8* hash1, uint8* hash2)
+{
+    int diff_count = 0;
+    for (int i = 0; i < 32; i++) {  // 哈希值共32字节=256比特
+        uint8 xor_val = hash1[i] ^ hash2[i];
+        // 统计异或结果中1的个数（即差异比特数）
+        while (xor_val) {
+            diff_count++;
+            xor_val &= xor_val - 1;
+        }
+    }
+    return diff_count;
+}
+
+/* 辅助函数：打印字节的二进制表示 */
+static void print_byte_binary(uint8 byte, char* buf)
+{
+    for (int i = 0; i < 8; i++) {
+        buf[i] = (byte >> (7 - i)) & 0x01 ? '1' : '0';
+    }
+    buf[8] = '\0';
+}
+
+/* 执行雪崩效应测试 */
+static void run_avalanche_test()
+{
+    const char* original_input = "sm3_avalanche_test_2024";
+    int original_len = strlen(original_input);
+    uint8 original_hash[32];  // 原始哈希H0
+    char original_hash_hex[65];
+    int config_count = sizeof(avalanche_configs) / sizeof(AvalancheConfig);
+    int total_diff = 0;
+    int diff_array[5];  // 存储每次的差异比特数
+
+    printf("\n\n==================== 雪崩效应测试 ====================\n");
+    printf("原始输入字符串: %s\n", original_input);
+    printf("原始输入长度: %d字节（%dbit）\n", original_len, original_len * 8);
+    printf("原始输入十六进制: ");
+    print_hex_with_space((uint8*)original_input, original_len);
+    printf("\n");
+
+    // 计算原始输入的哈希值H0
+    if (sm3_hash((uint8*)original_input, original_len, original_hash) != 0) {
+        printf("原始哈希值计算失败！\n");
+        return;
+    }
+    hash_to_hex(original_hash, original_hash_hex);
+    printf("原始哈希值H0: ");
+    // 按格式输出H0（每8字节加空格）
+    for (int i = 0; i < 64; i++) {
+        printf("%c", original_hash_hex[i]);
+        if ((i + 1) % 16 == 0 && i != 63) {  // 16个十六进制字符=8字节
+            printf(" ");
+        }
+    }
+    printf("\n\n");
+
+    // 执行5组比特翻转测试
+    for (int i = 0; i < config_count; i++) {
+        AvalancheConfig* config = &avalanche_configs[i];
+        uint8 modified_input[32];  // 修改后的输入
+        uint8 modified_hash[32];   // 修改后的哈希Hx
+        char modified_hash_hex[65];
+        char original_byte_bin[9];
+        char modified_byte_bin[9];
+
+        // 复制原始输入并修改指定比特
+        memcpy(modified_input, original_input, original_len);
+        int byte_idx = config->byte_idx - 1;  // 转换为0-based索引
+        int bit_idx = config->bit_idx - 1;    // 转换为0-based索引（高位为0）
+        uint8 original_byte = modified_input[byte_idx];
+        // 翻转指定比特（异或1）
+        modified_input[byte_idx] ^= (1 << (7 - bit_idx));
+        uint8 modified_byte = modified_input[byte_idx];
+
+        // 计算修改后输入的哈希值Hx
+        if (sm3_hash(modified_input, original_len, modified_hash) != 0) {
+            printf("测试%d：哈希计算失败！\n", i + 1);
+            continue;
+        }
+        hash_to_hex(modified_hash, modified_hash_hex);
+
+        // 统计差异比特数
+        int diff_bits = count_diff_bits(original_hash, modified_hash);
+        total_diff += diff_bits;
+        diff_array[i] = diff_bits;
+
+        // 打印测试结果
+        printf("================================================================================\n");
+        printf("测试 %d: 修改%s\n", i + 1, config->desc);
+        printf("原始输入: ");
+        print_hex_with_space((uint8*)original_input, original_len);
+        printf("\n");
+        printf("修改后输入: ");
+        print_hex_with_space(modified_input, original_len);
+        printf("\n");
+        // 打印修改的字节详情
+        print_byte_binary(original_byte, original_byte_bin);
+        print_byte_binary(modified_byte, modified_byte_bin);
+        printf("修改的字节: 第%d字节 原始: 0x%02x (二进制: %s) -> 修改: 0x%02x (二进制: %s)\n",
+               config->byte_idx, original_byte, original_byte_bin, modified_byte, modified_byte_bin);
+        // 打印哈希值
+        printf("原始哈希H0: ");
+        for (int j = 0; j < 64; j++) {
+            printf("%c", original_hash_hex[j]);
+            if ((j + 1) % 16 == 0 && j != 63) {
+                printf(" ");
+            }
+        }
+        printf("\n");
+        printf("修改后H%d: ", i + 1);
+        for (int j = 0; j < 64; j++) {
+            printf("%c", modified_hash_hex[j]);
+            if ((j + 1) % 16 == 0 && j != 63) {
+                printf(" ");
+            }
+        }
+        printf("\n");
+        printf("差异比特数: %d比特 (%.2f%%)\n", diff_bits, (diff_bits / 256.0) * 100);
+        printf("================================================================================\n");
+    }
+
+    // 输出测试统计
+    float avg_diff = (float)total_diff / config_count;
+    printf("\n==================== 雪崩效应测试统计 ====================\n");
+    printf("测试次数: %d次\n", config_count);
+    printf("每次差异比特数: ");
+    for (int i = 0; i < config_count; i++) {
+        printf("%d ", diff_array[i]);
+    }
+    printf("\n");
+    printf("平均差异比特数: %.2f比特 (%.2f%%)\n", avg_diff, (avg_diff / 256.0) * 100);
+    printf("SM3标准要求: 差异比特数≥128比特（50%%以上）\n");
+    printf("测试结论: %s\n", avg_diff >= 128 ? "? 满足雪崩效应要求" : "? 不满足雪崩效应要求");
+}
+// ====================================== 新增代码结束 ======================================
+
+/* 主函数：自动执行所有测试用例（原有测试+雪崩效应测试） */
+int main()
+{
+    uint8 hash_output[32];
+    char hash_hex[65];  // 存储转换后的十六进制哈希字符串
+    int case_count = sizeof(test_cases) / sizeof(TestCase);
+    int i, ret;
+
+    printf("==================== SM3算法自动测试 ====================\n");
+    printf("共执行 %d 组基础测试用例\n\n", case_count);
+
+    // 遍历所有基础测试用例
+    for (i = 0; i < case_count; i++) {
+        TestCase* tc = &test_cases[i];
+        printf("--------------------------------------------------------\n");
+        printf("%s\n", tc->desc);
+        printf("输入字符串: %s（长度：%d字节）\n", 
+               tc->input[0] == '\0' ? "空字符串" : tc->input, 
+               (int)strlen(tc->input));
+
+        // 计算SM3哈希
+        ret = sm3_hash((uint8*)tc->input, strlen(tc->input), hash_output);
+        if (ret != 0) {
+            printf("测试结果：? 哈希计算失败（错误码：%d）\n", ret);
+            continue;
+        }
+
+        // 转换哈希结果为十六进制字符串
+        hash_to_hex(hash_output, hash_hex);
+
+        // 输出结果并对比
+        printf("计算哈希值: %s\n", hash_hex);
+        printf("标准哈希值: %s\n", tc->expected);
+        if (strcmp(hash_hex, tc->expected) == 0) {
+            printf("测试结果：? 通过\n");
+        } else {
+            printf("测试结果：? 失败（哈希值不匹配）\n");
+        }
+    }
+
+    printf("\n--------------------------------------------------------\n");
+    printf("所有基础测试用例执行完毕！\n");
+
+    // 执行雪崩效应测试（新增）
+    run_avalanche_test();
+
+    /* 暂停窗口（按任意键关闭） */
+    printf("\n按任意键退出...");
+    getchar();
+    return 0;
+}
